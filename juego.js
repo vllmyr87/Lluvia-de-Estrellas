@@ -8,13 +8,126 @@ const SEGUNDOS_ENTRE_OBJETOS = 0.8;
 const PROBABILIDAD_METEORITO = 0.25;
 const PROBABILIDAD_ESTRELLA_DORADA = 0.15;
 const VIDAS_INICIALES = 3;
+const CLAVE_GUARDADO = 'lluvia-de-estrellas:guardado';
 
 const lienzo = document.getElementById('juego');
 const pincel = lienzo.getContext('2d');
 const teclas = new Set();
-let estado = crearEstado(0);
+const preferencias = cargarPreferencias();
+let estado = crearEstado(preferencias.record);
 let anterior = null;
 let pausado = true;
+let partidaIniciada = false;
+let sonidoActivado = preferencias.sonido;
+let contextoAudio = null;
+let audioInicializado = false;
+
+function valoresIniciales() {
+  return { record: 0, sonido: true };
+}
+
+function cargarPreferencias() {
+  let contenido;
+
+  try {
+    contenido = window.localStorage.getItem(CLAVE_GUARDADO);
+  } catch (error) {
+    console.error('No se pudieron leer los datos guardados.', error);
+    return valoresIniciales();
+  }
+
+  if (contenido === null) return valoresIniciales();
+
+  let guardado;
+
+  try {
+    guardado = JSON.parse(contenido);
+  } catch (error) {
+    console.warn(
+      'Los datos guardados están dañados; se usarán los valores iniciales.',
+      error
+    );
+    return valoresIniciales();
+  }
+
+  if (
+    guardado === null ||
+    typeof guardado !== 'object' ||
+    Array.isArray(guardado) ||
+    Object.keys(guardado).length !== 2 ||
+    !Object.prototype.hasOwnProperty.call(guardado, 'record') ||
+    !Object.prototype.hasOwnProperty.call(guardado, 'sonido') ||
+    !Number.isSafeInteger(guardado.record) ||
+    guardado.record < 0 ||
+    typeof guardado.sonido !== 'boolean'
+  ) {
+    return valoresIniciales();
+  }
+
+  return guardado;
+}
+
+function guardarPreferencias() {
+  try {
+    window.localStorage.setItem(
+      CLAVE_GUARDADO,
+      JSON.stringify({
+        record: estado.record,
+        sonido: sonidoActivado
+      })
+    );
+  } catch (error) {
+    console.error('No se pudieron guardar las preferencias.', error);
+  }
+}
+
+function obtenerFase() {
+  if (estado.terminado) return 'fin';
+  if (!pausado) return 'jugando';
+  return partidaIniciada ? 'pausa' : 'inicio';
+}
+
+function iniciarAudio() {
+  if (audioInicializado) return;
+  audioInicializado = true;
+
+  if (typeof window.AudioContext !== 'function') {
+    console.error('Este navegador no admite Web Audio.');
+    return;
+  }
+
+  try {
+    contextoAudio = new window.AudioContext();
+
+    if (contextoAudio.state === 'suspended') {
+      contextoAudio.resume().catch(function (error) {
+        console.error('No se pudo activar el audio.', error);
+      });
+    }
+  } catch (error) {
+    console.error('No se pudo iniciar el audio.', error);
+  }
+}
+
+function reproducirTono(frecuencia, duracion) {
+  if (!sonidoActivado || contextoAudio === null) return;
+
+  try {
+    const oscilador = contextoAudio.createOscillator();
+    const volumen = contextoAudio.createGain();
+    const ahora = contextoAudio.currentTime;
+
+    oscilador.frequency.value = frecuencia;
+    volumen.gain.setValueAtTime(0.12, ahora);
+    volumen.gain.exponentialRampToValueAtTime(0.001, ahora + duracion);
+    oscilador.connect(volumen);
+    volumen.connect(contextoAudio.destination);
+    oscilador.start(ahora);
+    oscilador.stop(ahora + duracion);
+  } catch (error) {
+    console.error('No se pudo reproducir el sonido.', error);
+  }
+}
 
 function crearEstado(record) {
   return {
@@ -108,10 +221,13 @@ function actualizar(dt) {
 
       if (objeto.tipo === 'estrella') {
         estado.puntos += 1;
+        reproducirTono(660, 0.12);
       } else if (objeto.tipo === 'estrella_dorada') {
         estado.puntos += 3;
+        reproducirTono(880, 0.2);
       } else {
         estado.vidas -= 1;
+        reproducirTono(180, 0.18);
       }
 
     } else if (objeto.y + objeto.alto > ALTO) {
@@ -130,10 +246,11 @@ function actualizar(dt) {
 
   if (estado.vidas <= 0) {
     estado.terminado = true;
-    estado.record = Math.max(
-      estado.record,
-      estado.puntos
-    );
+    if (estado.puntos > estado.record) {
+      estado.record = estado.puntos;
+      guardarPreferencias();
+    }
+    reproducirTono(220, 0.25);
   }
 }
 
@@ -184,19 +301,35 @@ function dibujar() {
     12, 30, 'left'
   );
 
-  const mensajes = estado.terminado
+  const fase = obtenerFase();
+  const etiquetaFase = {
+    inicio: 'Inicio',
+    jugando: 'Jugando',
+    pausa: 'Pausa',
+    fin: 'Fin'
+  };
+
+  texto('Estado: ' + etiquetaFase[fase], 12, 58, 'left');
+
+  const mensajes = fase === 'fin'
     ? [
         'Fin del juego',
         'Hiciste ' + estado.puntos + ' puntos',
         'Presioná R para jugar de nuevo'
       ]
-    : pausado
+    : fase === 'inicio'
       ? [
-          'Pausa',
+          'Inicio',
           'Hacé clic acá para jugar',
           'Flechas o A/D para moverte'
         ]
-      : [];
+      : fase === 'pausa'
+        ? [
+            'Pausa',
+            'Hacé clic acá para continuar',
+            'Flechas o A/D para moverte'
+          ]
+        : [];
 
   mensajes.forEach(function (linea, i) {
     texto(
@@ -231,6 +364,62 @@ const TECLAS = {
   D: 'derecha'
 };
 
+const acciones = document.createElement('div');
+acciones.className = 'acciones-juego';
+acciones.style.display = 'flex';
+acciones.style.gap = '12px';
+acciones.style.flexWrap = 'wrap';
+acciones.style.justifyContent = 'center';
+
+function estiloBoton(boton) {
+  boton.style.minHeight = '44px';
+  boton.style.padding = '8px 12px';
+  boton.style.fontSize = '16px';
+  boton.style.borderRadius = '8px';
+  boton.style.border = '1px solid #64748b';
+  boton.style.background = '#1e293b';
+  boton.style.color = '#e2e8f0';
+}
+
+const botonSonido = document.createElement('button');
+botonSonido.type = 'button';
+botonSonido.addEventListener('click', function () {
+  sonidoActivado = !sonidoActivado;
+  actualizarBotonSonido();
+  guardarPreferencias();
+});
+estiloBoton(botonSonido);
+
+function actualizarBotonSonido() {
+  botonSonido.textContent = sonidoActivado
+    ? 'Sonido: activado'
+    : 'Sonido: desactivado';
+  botonSonido.setAttribute('aria-pressed', String(sonidoActivado));
+}
+
+const botonReiniciarDatos = document.createElement('button');
+botonReiniciarDatos.type = 'button';
+botonReiniciarDatos.textContent = 'Reiniciar datos';
+botonReiniciarDatos.addEventListener('click', function () {
+  try {
+    window.localStorage.removeItem(CLAVE_GUARDADO);
+  } catch (error) {
+    console.error('No se pudieron reiniciar los datos guardados.', error);
+  }
+
+  estado.record = 0;
+  sonidoActivado = true;
+  actualizarBotonSonido();
+});
+estiloBoton(botonReiniciarDatos);
+
+actualizarBotonSonido();
+acciones.appendChild(botonSonido);
+acciones.appendChild(botonReiniciarDatos);
+lienzo.insertAdjacentElement('afterend', acciones);
+
+document.addEventListener('pointerdown', iniciarAudio, { once: true });
+
 window.addEventListener('keydown', function (evento) {
   if (TECLAS[evento.key]) {
     teclas.add(TECLAS[evento.key]);
@@ -242,6 +431,7 @@ window.addEventListener('keydown', function (evento) {
     estado.terminado
   ) {
     estado = crearEstado(estado.record);
+    partidaIniciada = true;
   }
 });
 
@@ -258,6 +448,7 @@ window.addEventListener('blur', function () {
 
 lienzo.addEventListener('pointerdown', function () {
   pausado = false;
+  partidaIniciada = true;
   lienzo.focus();
 });
 
@@ -266,6 +457,7 @@ document.querySelectorAll('[data-direccion]').forEach(function (boton) {
 
   boton.addEventListener('pointerdown', function () {
     pausado = false;
+    partidaIniciada = true;
     teclas.add(direccion);
   });
 
